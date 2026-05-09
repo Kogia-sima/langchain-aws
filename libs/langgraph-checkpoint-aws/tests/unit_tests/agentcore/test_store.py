@@ -2,12 +2,17 @@
 Unit tests for AgentCore Memory Store.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
 from botocore.exceptions import ClientError
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.store.base import (
     GetOp,
     Item,
@@ -18,7 +23,32 @@ from langgraph.store.base import (
     SearchOp,
 )
 
-from langgraph_checkpoint_aws.agentcore.store import AgentCoreMemoryStore
+from langgraph_checkpoint_aws.agentcore.store import (
+    _STORE_KEY_METADATA_KEY,
+    AgentCoreMemoryStore,
+)
+
+
+def _make_event(
+    *,
+    key: str,
+    text: str = "Hello, world!",
+    role: str = "USER",
+    timestamp: datetime | None = None,
+    event_id: str = "event-123",
+    include_metadata: bool = True,
+) -> dict:
+    """Build a minimal AgentCore `list_events` event entry for tests."""
+    event: dict = {
+        "eventId": event_id,
+        "eventTimestamp": timestamp or datetime(2024, 1, 1, tzinfo=timezone.utc),
+        "payload": [
+            {"conversational": {"content": {"text": text}, "role": role}}
+        ],
+    }
+    if include_metadata:
+        event["metadata"] = {_STORE_KEY_METADATA_KEY: {"stringValue": key}}
+    return event
 
 
 class TestAgentCoreMemoryStore:
@@ -30,7 +60,7 @@ class TestAgentCoreMemoryStore:
         mock_client = Mock()
         mock_client.create_event = MagicMock()
         mock_client.retrieve_memory_records = MagicMock()
-        mock_client.get_memory_record = MagicMock()
+        mock_client.list_events = MagicMock(return_value={"events": []})
         return mock_client
 
     @pytest.fixture
@@ -84,10 +114,13 @@ class TestAgentCoreMemoryStore:
         with pytest.raises(TypeError):
             AgentCoreMemoryStore()
 
-    def test_batch_get_op_success(self, store, mock_boto_client, sample_memory_record):
-        """Test successful GetOp operation."""
-        mock_boto_client.get_memory_record.return_value = {
-            "memoryRecord": sample_memory_record
+    def test_batch_get_op_success(self, store, mock_boto_client):
+        """GetOp returns the event whose metadata key matches `op.key`."""
+        mock_boto_client.list_events.return_value = {
+            "events": [
+                _make_event(key="other-key", text="Other"),
+                _make_event(key="test-key", text="Hello, world!"),
+            ]
         }
 
         ops = [GetOp(namespace=("test_actor", "test_session"), key="test-key")]
@@ -97,19 +130,22 @@ class TestAgentCoreMemoryStore:
         result = results[0]
         assert isinstance(result, Item)
         assert result.namespace == ("test_actor", "test_session")
-        assert result.key == sample_memory_record["memoryRecordId"]
-        assert result.value["content"] == "Hello, world!"
+        assert result.key == "test-key"
+        assert result.value["message"] == HumanMessage(content="Hello, world!")
 
-        mock_boto_client.get_memory_record.assert_called_once_with(
-            memoryId="test-memory-id", memoryRecordId="test-key"
+        mock_boto_client.list_events.assert_called_once_with(
+            memoryId="test-memory-id",
+            actorId="test_actor",
+            sessionId="test_session",
+            maxResults=100,
+            includePayloads=True,
         )
 
     def test_batch_get_op_not_found(self, store, mock_boto_client):
-        """Test GetOp when record not found."""
-        mock_boto_client.get_memory_record.side_effect = ClientError(
-            error_response={"Error": {"Code": "ResourceNotFoundException"}},
-            operation_name="GetMemoryRecord",
-        )
+        """GetOp returns None when no event metadata matches `op.key`."""
+        mock_boto_client.list_events.return_value = {
+            "events": [_make_event(key="some-other-key")]
+        }
 
         ops = [GetOp(namespace=("test_actor", "test_session"), key="nonexistent")]
         results = store.batch(ops)
@@ -117,11 +153,24 @@ class TestAgentCoreMemoryStore:
         assert len(results) == 1
         assert results[0] is None
 
+    def test_batch_get_op_resource_not_found(self, store, mock_boto_client):
+        """GetOp returns None when the underlying memory resource is missing."""
+        mock_boto_client.list_events.side_effect = ClientError(
+            error_response={"Error": {"Code": "ResourceNotFoundException"}},
+            operation_name="ListEvents",
+        )
+
+        ops = [GetOp(namespace=("test_actor", "test_session"), key="test-key")]
+        results = store.batch(ops)
+
+        assert len(results) == 1
+        assert results[0] is None
+
     def test_batch_get_op_other_error(self, store, mock_boto_client):
-        """Test GetOp with other boto3 errors."""
-        mock_boto_client.get_memory_record.side_effect = ClientError(
+        """GetOp re-raises non-NotFound boto3 errors."""
+        mock_boto_client.list_events.side_effect = ClientError(
             error_response={"Error": {"Code": "AccessDeniedException"}},
-            operation_name="GetMemoryRecord",
+            operation_name="ListEvents",
         )
 
         ops = [GetOp(namespace=("test_actor", "test_session"), key="test-key")]
@@ -129,8 +178,64 @@ class TestAgentCoreMemoryStore:
         with pytest.raises(ClientError):
             store.batch(ops)
 
+    def test_batch_get_op_returns_most_recent_when_duplicate_keys(
+        self, store, mock_boto_client
+    ):
+        """When the same key was put multiple times, get returns the latest event."""
+        older = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        newer = older + timedelta(hours=1)
+        mock_boto_client.list_events.return_value = {
+            "events": [
+                _make_event(
+                    key="test-key", text="old", timestamp=older, event_id="ev-old"
+                ),
+                _make_event(
+                    key="test-key", text="new", timestamp=newer, event_id="ev-new"
+                ),
+            ]
+        }
+
+        ops = [GetOp(namespace=("test_actor", "test_session"), key="test-key")]
+        result = store.batch(ops)[0]
+
+        assert isinstance(result, Item)
+        assert result.value["message"] == HumanMessage(content="new")
+        assert result.created_at == newer
+        assert result.updated_at == newer
+
+    def test_batch_get_op_pagination(self, store, mock_boto_client):
+        """GetOp follows nextToken when listing events."""
+        mock_boto_client.list_events.side_effect = [
+            {
+                "events": [_make_event(key="other-1")],
+                "nextToken": "token-1",
+            },
+            {
+                "events": [_make_event(key="test-key", text="page-2")],
+            },
+        ]
+
+        ops = [GetOp(namespace=("test_actor", "test_session"), key="test-key")]
+        result = store.batch(ops)[0]
+
+        assert isinstance(result, Item)
+        assert result.value["message"] == HumanMessage(content="page-2")
+        assert mock_boto_client.list_events.call_count == 2
+        second_call_kwargs = mock_boto_client.list_events.call_args_list[1].kwargs
+        assert second_call_kwargs["nextToken"] == "token-1"
+
+    def test_batch_get_op_invalid_namespace(self, store, mock_boto_client):
+        """GetOp validates namespace shape, mirroring PutOp."""
+        ops = [GetOp(namespace=("only_one_element",), key="test-key")]
+
+        with pytest.raises(
+            ValueError, match="Namespace must be a tuple of \\(actor_id, session_id\\)"
+        ):
+            store.batch(ops)
+        mock_boto_client.list_events.assert_not_called()
+
     def test_batch_put_op_success(self, store, mock_boto_client, sample_item_data):
-        """Test successful PutOp operation."""
+        """PutOp passes user-provided key in `metadata` so it can be looked up later."""
         mock_boto_client.create_event.return_value = {
             "event": {"eventId": "event-123", "memoryId": "test-memory-id"}
         }
@@ -154,6 +259,9 @@ class TestAgentCoreMemoryStore:
         assert call_args["sessionId"] == "test_session"
         assert len(call_args["payload"]) == 1
         assert call_args["payload"][0]["conversational"]["role"] == "USER"
+        assert call_args["metadata"] == {
+            _STORE_KEY_METADATA_KEY: {"stringValue": "test-key"}
+        }
 
     def test_batch_put_op_delete(self, store, mock_boto_client):
         """Test PutOp with None value (delete operation)."""
@@ -187,6 +295,9 @@ class TestAgentCoreMemoryStore:
             "I can help you with that!"
             in call_args["payload"][0]["conversational"]["content"]["text"]
         )
+        assert call_args["metadata"] == {
+            _STORE_KEY_METADATA_KEY: {"stringValue": "test-key"}
+        }
 
     def test_batch_put_op_with_tool_message(self, store, mock_boto_client):
         """Test PutOp with tool message."""
@@ -205,6 +316,9 @@ class TestAgentCoreMemoryStore:
 
         call_args = mock_boto_client.create_event.call_args[1]
         assert call_args["payload"][0]["conversational"]["role"] == "TOOL"
+        assert call_args["metadata"] == {
+            _STORE_KEY_METADATA_KEY: {"stringValue": "test-key"}
+        }
 
     def test_batch_put_op_with_system_message(self, store, mock_boto_client):
         """Test PutOp with system message."""
@@ -223,6 +337,9 @@ class TestAgentCoreMemoryStore:
 
         call_args = mock_boto_client.create_event.call_args[1]
         assert call_args["payload"][0]["conversational"]["role"] == "OTHER"
+        assert call_args["metadata"] == {
+            _STORE_KEY_METADATA_KEY: {"stringValue": "test-key"}
+        }
 
     def test_batch_put_op_with_invalid_value(self, store, mock_boto_client):
         """Test PutOp with value that doesn't contain a message."""
@@ -238,6 +355,41 @@ class TestAgentCoreMemoryStore:
 
         with pytest.raises(ValueError, match="Value must contain a 'message' key"):
             store.batch(ops)
+
+    def test_put_get_roundtrip(self, store, mock_boto_client):
+        """End-to-end: put then get should return the stored message under the same key."""
+        captured: dict = {}
+
+        def _capture_create_event(**kwargs):
+            captured["kwargs"] = kwargs
+            return {"event": {"eventId": "event-123"}}
+
+        mock_boto_client.create_event.side_effect = _capture_create_event
+
+        # First, put
+        store.put(
+            ("test_actor", "test_session"),
+            "msg-1",
+            {"message": HumanMessage(content="Hello, world!")},
+        )
+
+        # Now arrange list_events to echo the event we "stored"
+        kwargs = captured["kwargs"]
+        echoed_event = {
+            "eventId": "event-123",
+            "eventTimestamp": datetime(2024, 1, 1, tzinfo=timezone.utc),
+            "payload": kwargs["payload"],
+            "metadata": kwargs["metadata"],
+        }
+        mock_boto_client.list_events.return_value = {"events": [echoed_event]}
+
+        # Then, get
+        item = store.get(("test_actor", "test_session"), "msg-1")
+
+        assert isinstance(item, Item)
+        assert item.key == "msg-1"
+        assert item.namespace == ("test_actor", "test_session")
+        assert item.value["message"] == HumanMessage(content="Hello, world!")
 
     def test_batch_search_op_success(
         self, store, mock_boto_client, sample_memory_record
@@ -322,8 +474,8 @@ class TestAgentCoreMemoryStore:
         self, store, mock_boto_client, sample_memory_record, sample_item_data
     ):
         """Test batch with mixed operation types."""
-        mock_boto_client.get_memory_record.return_value = {
-            "memoryRecord": sample_memory_record
+        mock_boto_client.list_events.return_value = {
+            "events": [_make_event(key="test-key", text="Hello, world!")]
         }
         mock_boto_client.retrieve_memory_records.return_value = {
             "memoryRecordSummaries": [sample_memory_record]
@@ -372,19 +524,26 @@ class TestAgentCoreMemoryStore:
 
         asyncio.run(test_async())
 
-    def test_convert_memory_record_to_item(self, store, sample_memory_record):
-        """Test conversion of memory record to Item."""
-        namespace = ("test_actor", "test_session")
+    def test_reconstruct_message_roles(self, store):
+        """All conversational roles round-trip back to a LangChain message class."""
+        assert store._reconstruct_message("hi", "USER") == HumanMessage(content="hi")
+        assert store._reconstruct_message("hi", "ASSISTANT") == AIMessage(content="hi")
+        assert store._reconstruct_message("hi", "TOOL") == ToolMessage(
+            content="hi", tool_call_id=""
+        )
+        assert store._reconstruct_message("hi", "OTHER") == SystemMessage(content="hi")
+        # Unknown role yields None so the caller can skip it.
+        assert store._reconstruct_message("hi", "WHO?") is None
+        assert store._reconstruct_message("hi", None) is None
 
-        item = store._convert_memory_record_to_item(sample_memory_record, namespace)
-
-        assert isinstance(item, Item)
-        assert item.namespace == namespace
-        assert item.key == sample_memory_record["memoryRecordId"]
-        assert item.value["content"] == "Hello, world!"
-        assert item.value["memory_strategy_id"] == "strategy-123"
-        assert isinstance(item.created_at, datetime)
-        assert isinstance(item.updated_at, datetime)
+    def test_extract_message_skips_non_conversational_payload_items(self, store):
+        """`blob`-only or empty payload entries are ignored without raising."""
+        payload = [
+            {"blob": "some-binary-blob"},
+            {"conversational": {"content": {"text": "hello"}, "role": "USER"}},
+        ]
+        message = store._extract_message_from_event_payload(payload)
+        assert message == HumanMessage(content="hello")
 
     def test_convert_memory_records_to_search_items(self, store, sample_memory_record):
         """Test conversion of memory records to SearchItem objects."""
