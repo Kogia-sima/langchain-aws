@@ -14,7 +14,13 @@ from typing import Any
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.store.base import (
     BaseStore,
     GetOp,
@@ -32,6 +38,13 @@ from langgraph_checkpoint_aws.agentcore.helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Metadata key used to round-trip the user-provided `op.key` through AgentCore.
+# AgentCore's `create_event` API does not accept a caller-chosen event id, so we
+# stash the store key in the event's `metadata` map and look events up by it
+# on `get`. Per the CreateEvent API, `metadata` values are tagged unions of
+# shape `{"stringValue": <str>}`.
+_STORE_KEY_METADATA_KEY = "langgraph_store_key"
 
 
 class AgentCoreMemoryStore(BaseStore):
@@ -142,34 +155,143 @@ class AgentCoreMemoryStore(BaseStore):
             sessionId=session_id,
             eventTimestamp=datetime.now(timezone.utc),
             payload=conversational_payloads,
+            metadata={_STORE_KEY_METADATA_KEY: {"stringValue": op.key}},
         )
         logger.debug(f"Created event for message in namespace {op.namespace}")
 
     def _handle_get(self, op: GetOp) -> Result:
-        """Handle GetOp by retrieving a specific memory record from AgentCore Memory."""
+        """Handle GetOp by listing events in the namespace and matching `op.key`.
+
+        Events stored via `_handle_put` carry the user-provided key in their
+        metadata (see `_STORE_KEY_METADATA_KEY`). We page through events for the
+        (actor_id, session_id) namespace and return the most recent event whose
+        metadata key matches.
+        """
+        if len(op.namespace) != 2:
+            raise ValueError("Namespace must be a tuple of (actor_id, session_id)")
+
+        actor_id, session_id = op.namespace
+
         try:
-            response = self.client.get_memory_record(
-                memoryId=self.memory_id, memoryRecordId=op.key
-            )
-
-            memory_record = response.get("memoryRecord")
-            if not memory_record:
-                return None
-
-            return self._convert_memory_record_to_item(memory_record, op.namespace)
-
+            events = self._list_all_events(actor_id, session_id)
         except ClientError as e:
             error_code = e.response["Error"]["Code"]
             if error_code == "ResourceNotFoundException":
-                # Memory record not found
                 return None
-            else:
-                # Re-raise other client errors
-                logger.error(f"Failed to get memory record: {e}")
-                raise
-        except Exception as e:
-            logger.error(f"Failed to get memory record: {e}")
+            logger.error(f"Failed to list events: {e}")
             raise
+
+        matched_events = [
+            event for event in events if self._event_store_key(event) == op.key
+        ]
+        if not matched_events:
+            return None
+
+        # If the same key was put multiple times, return the most recent event.
+        latest_event = max(
+            matched_events,
+            key=lambda event: event.get(
+                "eventTimestamp", datetime.min.replace(tzinfo=timezone.utc)
+            ),
+        )
+        return self._convert_event_to_item(latest_event, op.namespace, op.key)
+
+    def _list_all_events(self, actor_id: str, session_id: str) -> list[dict[str, Any]]:
+        """Page through every event for the given (actor_id, session_id)."""
+        events: list[dict[str, Any]] = []
+        next_token: str | None = None
+
+        while True:
+            params: dict[str, Any] = {
+                "memoryId": self.memory_id,
+                "actorId": actor_id,
+                "sessionId": session_id,
+                "maxResults": 100,
+                "includePayloads": True,
+            }
+            if next_token:
+                params["nextToken"] = next_token
+
+            response = self.client.list_events(**params)
+            events.extend(response.get("events", []))
+
+            next_token = response.get("nextToken")
+            if not next_token:
+                break
+
+        return events
+
+    @staticmethod
+    def _event_store_key(event: dict[str, Any]) -> str | None:
+        """Extract the user-provided store key from an event's metadata.
+
+        AgentCore returns metadata values as tagged unions of shape
+        `{"stringValue": <str>}`, so unwrap the inner `stringValue` here.
+        """
+        entry = (event.get("metadata") or {}).get(_STORE_KEY_METADATA_KEY)
+        if isinstance(entry, dict):
+            return entry.get("stringValue")
+        return None
+
+    def _convert_event_to_item(
+        self, event: dict[str, Any], namespace: tuple[str, ...], key: str
+    ) -> Item:
+        """Convert an AgentCore event back into a Store `Item`."""
+        message = self._extract_message_from_event_payload(event.get("payload") or [])
+
+        timestamp = event.get("eventTimestamp")
+        if isinstance(timestamp, str):
+            try:
+                timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except (ValueError, AttributeError):
+                timestamp = datetime.now(timezone.utc)
+        elif timestamp is None:
+            timestamp = datetime.now(timezone.utc)
+
+        value: dict[str, Any] = {}
+        if message is not None:
+            value["message"] = message
+
+        return Item(
+            namespace=namespace,
+            key=key,
+            value=value,
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+
+    def _extract_message_from_event_payload(
+        self, payload: list[dict[str, Any]]
+    ) -> BaseMessage | None:
+        """Reconstruct a `BaseMessage` from the first conversational payload entry."""
+        for item in payload:
+            conversational = item.get("conversational")
+            if not conversational:
+                continue
+            text = (conversational.get("content") or {}).get("text", "")
+            role = conversational.get("role")
+            message = self._reconstruct_message(text, role)
+            if message is not None:
+                return message
+        return None
+
+    @staticmethod
+    def _reconstruct_message(text: str, role: str | None) -> BaseMessage | None:
+        """Map AgentCore conversational roles back to LangChain message classes.
+
+        The original `tool_call_id` is not preserved on the wire (the
+        conversational payload only carries text + role), so reconstructed
+        `ToolMessage`s use an empty `tool_call_id`.
+        """
+        if role == "USER":
+            return HumanMessage(content=text)
+        if role == "ASSISTANT":
+            return AIMessage(content=text)
+        if role == "TOOL":
+            return ToolMessage(content=text, tool_call_id="")
+        if role == "OTHER":
+            return SystemMessage(content=text)
+        return None
 
     def _handle_search(self, op: SearchOp) -> Result:
         """Handle SearchOp by retrieving memory records from AgentCore Memory."""
@@ -200,39 +322,6 @@ class AgentCoreMemoryStore(BaseStore):
         if not namespace_tuple:
             return "/"
         return "/" + "/".join(namespace_tuple)
-
-    def _convert_memory_record_to_item(
-        self, memory_record: dict, namespace: tuple[str, ...]
-    ) -> Item:
-        """Convert a single AgentCore memory record to an Item object."""
-        # Extract content
-        content = memory_record.get("content", {})
-        text = content.get("text", "") if isinstance(content, dict) else str(content)
-
-        # Extract metadata
-        memory_record_id = memory_record.get("memoryRecordId", str(uuid.uuid4()))
-        created_at = memory_record.get("createdAt")
-
-        # Parse timestamp - API only provides createdAt, use it for both created_at and updated_at # noqa: E501
-        if isinstance(created_at, str):
-            try:
-                created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            except (ValueError, AttributeError):
-                created_at = datetime.now(timezone.utc)
-        elif created_at is None:
-            created_at = datetime.now(timezone.utc)
-
-        return Item(
-            namespace=namespace,
-            key=memory_record_id,
-            value={
-                "content": text,
-                "memory_strategy_id": memory_record.get("memoryStrategyId"),
-                "namespaces": memory_record.get("namespaces", []),
-            },
-            created_at=created_at,
-            updated_at=created_at,  # Memory records are not updated
-        )
 
     def _convert_memory_records_to_search_items(
         self, memory_records: list, namespace: tuple[str, ...]
